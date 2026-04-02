@@ -1,12 +1,68 @@
-import React, { useEffect, useState, useContext } from "react";
-import { MessageSquare, Trash2, Edit2, Heart, Send } from "lucide-react";
+import React, { useCallback, useContext, useEffect, useState } from "react";
+import {
+  Edit2,
+  Loader2,
+  MessageSquare,
+  Send,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+} from "lucide-react";
 import apiClient from "../api/axios.js";
 import { AuthContext } from "../context/AuthContext.jsx";
 import { formatTimeAgo } from "../utils/formatters.js";
 import { getErrorMessage } from "../utils/helpers.js";
 
+const getMatchingIds = (entries = [], key) =>
+  entries
+    .map((entry) => {
+      const value = entry?.[key] ?? entry?._id ?? entry;
+      if (!value) return "";
+      if (typeof value === "object") {
+        return String(value._id || "");
+      }
+      return String(value);
+    })
+    .filter(Boolean);
+
+const fetchReactionSummary = async (contentId, type, currentUserId) => {
+  try {
+    const [likesResponse, dislikesResponse] = await Promise.all([
+      apiClient.post(`/likes/likes-count/${contentId}`, { type }),
+      apiClient.post(`/dislikes/Dislikes-count/${contentId}`, { type }),
+    ]);
+
+    const likedIds = getMatchingIds(likesResponse.data?.user_ids, "liked_by");
+    const dislikedIds = getMatchingIds(dislikesResponse.data?.user_ids, "disliked_by");
+    const userId = currentUserId ? String(currentUserId) : "";
+
+    return {
+      likesCount: likesResponse.data?.likes_count ?? likedIds.length,
+      dislikesCount: dislikesResponse.data?.dislikes_count ?? dislikedIds.length,
+      isLiked: userId ? likedIds.includes(userId) : false,
+      isDisliked: userId ? dislikedIds.includes(userId) : false,
+    };
+  } catch {
+    return {
+      likesCount: 0,
+      dislikesCount: 0,
+      isLiked: false,
+      isDisliked: false,
+    };
+  }
+};
+
+const normalizeReplies = (response) => (Array.isArray(response.data) ? response.data : []);
+
+const formatReplyTime = (value) => {
+  if (!value) return "Recently";
+  return formatTimeAgo(value);
+};
+
 const TweetsFeed = () => {
   const { user } = useContext(AuthContext);
+  const currentUserId = user?._id ? String(user._id) : "";
+
   const [tweets, setTweets] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isComposing, setIsComposing] = useState(false);
@@ -14,13 +70,75 @@ const TweetsFeed = () => {
   const [editingTweet, setEditingTweet] = useState(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [repliesByTweet, setRepliesByTweet] = useState({});
+  const [expandedTweets, setExpandedTweets] = useState({});
+  const [loadingReplies, setLoadingReplies] = useState({});
+  const [replyDrafts, setReplyDrafts] = useState({});
+  const [submittingReplyFor, setSubmittingReplyFor] = useState("");
+  const [editingReply, setEditingReply] = useState(null);
+  const [replyActionId, setReplyActionId] = useState("");
 
-  // Fetch tweets
-  const fetchTweets = async () => {
+  const fetchTweetReplies = useCallback(
+    async (tweetId) => {
+      setLoadingReplies((previous) => ({ ...previous, [tweetId]: true }));
+
+      try {
+        const response = await apiClient.get(`/Twitter/tweet/${tweetId}/replies`);
+        const replies = normalizeReplies(response);
+
+        const enrichedReplies = await Promise.all(
+          replies.map(async (reply) => ({
+            ...reply,
+            author: reply.author || reply.owner || {},
+            ...(await fetchReactionSummary(reply._id, "Comment_Model", currentUserId)),
+          })),
+        );
+
+        setRepliesByTweet((previous) => ({
+          ...previous,
+          [tweetId]: enrichedReplies,
+        }));
+        setTweets((previous) =>
+          previous.map((tweet) =>
+            tweet._id === tweetId ? { ...tweet, repliesCount: enrichedReplies.length } : tweet,
+          ),
+        );
+      } catch (err) {
+        setError(getErrorMessage(err));
+      } finally {
+        setLoadingReplies((previous) => ({ ...previous, [tweetId]: false }));
+      }
+    },
+    [currentUserId],
+  );
+
+  const fetchTweets = useCallback(async () => {
     try {
       setLoading(true);
       const response = await apiClient.get("/Twitter/tweet/all");
-      setTweets(Array.isArray(response.data) ? response.data : []);
+      const list = Array.isArray(response.data) ? response.data : [];
+
+      const enrichedTweets = await Promise.all(
+        list.map(async (tweet) => {
+          const author = tweet.owner_details || tweet.author || {};
+          const [reactions, repliesResponse] = await Promise.all([
+            fetchReactionSummary(tweet._id, "Tweets", currentUserId),
+            apiClient.get(`/Twitter/tweet/${tweet._id}/replies`).catch(() => ({ data: [] })),
+          ]);
+
+          return {
+            ...tweet,
+            author,
+            likesCount: reactions.likesCount,
+            dislikesCount: reactions.dislikesCount,
+            isLiked: reactions.isLiked,
+            isDisliked: reactions.isDisliked,
+            repliesCount: normalizeReplies(repliesResponse).length,
+          };
+        }),
+      );
+
+      setTweets(enrichedTweets);
       setError("");
     } catch (err) {
       setError(getErrorMessage(err));
@@ -28,15 +146,19 @@ const TweetsFeed = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [currentUserId]);
 
   useEffect(() => {
     fetchTweets();
-  }, []);
+  }, [fetchTweets]);
 
-  // Create tweet
-  const handleCreateTweet = async (e) => {
-    e.preventDefault();
+  const showSuccess = (message) => {
+    setSuccess(message);
+    window.setTimeout(() => setSuccess(""), 3000);
+  };
+
+  const handleCreateTweet = async (event) => {
+    event.preventDefault();
     setError("");
 
     if (!composingTweet.tittle.trim() || !composingTweet.main_content.trim()) {
@@ -46,38 +168,33 @@ const TweetsFeed = () => {
 
     try {
       await apiClient.post("/Twitter/tweet/create", composingTweet);
-      setSuccess("Tweet posted successfully");
       setComposingTweet({ tittle: "", main_content: "" });
       setIsComposing(false);
-      fetchTweets();
-
-      setTimeout(() => setSuccess(""), 3000);
+      await fetchTweets();
+      showSuccess("Tweet posted successfully");
     } catch (err) {
       setError(getErrorMessage(err));
     }
   };
 
-  // Delete tweet
   const handleDeleteTweet = async (tweetId) => {
     if (!window.confirm("Are you sure you want to delete this tweet?")) return;
 
     try {
       setError("");
       await apiClient.delete(`/Twitter/tweet/manage/delete/${tweetId}`);
-      setSuccess("Tweet deleted successfully");
-      fetchTweets();
-      setTimeout(() => setSuccess(""), 3000);
+      await fetchTweets();
+      showSuccess("Tweet deleted successfully");
     } catch (err) {
       setError(getErrorMessage(err));
     }
   };
 
-  // Update tweet
-  const handleUpdateTweet = async (e) => {
-    e.preventDefault();
+  const handleUpdateTweet = async (event) => {
+    event.preventDefault();
     setError("");
 
-    if (!editingTweet.tittle.trim() || !editingTweet.main_content.trim()) {
+    if (!editingTweet?.tittle?.trim() || !editingTweet?.main_content?.trim()) {
       setError("Title and content are required");
       return;
     }
@@ -87,32 +204,104 @@ const TweetsFeed = () => {
         new_tittle: editingTweet.tittle,
         new_main_content: editingTweet.main_content,
       });
-      setSuccess("Tweet updated successfully");
       setEditingTweet(null);
-      fetchTweets();
-      setTimeout(() => setSuccess(""), 3000);
+      await fetchTweets();
+      showSuccess("Tweet updated successfully");
     } catch (err) {
       setError(getErrorMessage(err));
     }
   };
 
-  // Like tweet
-  const handleLikeTweet = async (tweetId) => {
+  const handleTweetReaction = async (tweetId, endpoint) => {
     try {
-      await apiClient.post(`/likes/toggle/${tweetId}`, { type: "Tweets" });
-      fetchTweets();
+      await apiClient.post(endpoint, { type: "Tweets" });
+      await fetchTweets();
     } catch (err) {
-      console.error("Error liking tweet:", err);
+      setError(getErrorMessage(err));
     }
   };
 
-  // Dislike tweet
-  const handleDislikeTweet = async (tweetId) => {
+  const toggleReplies = async (tweetId) => {
+    const isExpanded = Boolean(expandedTweets[tweetId]);
+
+    if (!isExpanded && !repliesByTweet[tweetId]) {
+      await fetchTweetReplies(tweetId);
+    }
+
+    setExpandedTweets((previous) => ({
+      ...previous,
+      [tweetId]: !isExpanded,
+    }));
+  };
+
+  const handleReplySubmit = async (tweetId) => {
+    const content = replyDrafts[tweetId]?.trim();
+    if (!content) return;
+
+    setSubmittingReplyFor(tweetId);
     try {
-      await apiClient.post(`/dislikes/toggle/${tweetId}`, { type: "Tweets" });
-      fetchTweets();
+      await apiClient.post(`/Twitter/tweet/${tweetId}/comment`, {
+        type: "Tweets",
+        main_content: content,
+      });
+      setReplyDrafts((previous) => ({ ...previous, [tweetId]: "" }));
+      setExpandedTweets((previous) => ({ ...previous, [tweetId]: true }));
+      await Promise.all([fetchTweetReplies(tweetId), fetchTweets()]);
+      showSuccess("Reply posted successfully");
     } catch (err) {
-      console.error("Error disliking tweet:", err);
+      setError(getErrorMessage(err));
+    } finally {
+      setSubmittingReplyFor("");
+    }
+  };
+
+  const handleDeleteReply = async (tweetId, replyId) => {
+    if (!window.confirm("Delete this reply?")) return;
+
+    setReplyActionId(replyId);
+    try {
+      await apiClient.post(`/Twitter/tweet/manage/${replyId}/delete-reply`);
+      if (editingReply?._id === replyId) {
+        setEditingReply(null);
+      }
+      await Promise.all([fetchTweetReplies(tweetId), fetchTweets()]);
+      showSuccess("Reply deleted successfully");
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setReplyActionId("");
+    }
+  };
+
+  const handleSaveReplyEdit = async () => {
+    if (!editingReply?.content?.trim()) return;
+
+    setReplyActionId(editingReply._id);
+    try {
+      await apiClient.patch(`/Comments/edit-comment/${editingReply._id}`, {
+        type: "Tweets",
+        new_content: editingReply.content.trim(),
+      });
+      const tweetId = editingReply.tweetId;
+      setEditingReply(null);
+      await fetchTweetReplies(tweetId);
+      showSuccess("Reply updated successfully");
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setReplyActionId("");
+    }
+  };
+
+  const handleReplyReaction = async (tweetId, replyId, endpoint) => {
+    setReplyActionId(replyId);
+    try {
+      await apiClient.post(endpoint, { type: "Comment_Model" });
+      await fetchTweetReplies(tweetId);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setReplyActionId("");
     }
   };
 
@@ -120,8 +309,8 @@ const TweetsFeed = () => {
     return (
       <div className="min-h-screen bg-[#0f0f0f] px-4 pb-20 pt-4 lg:px-10">
         <div className="mx-auto max-w-2xl space-y-4">
-          {Array.from({ length: 5 }).map((_, i) => (
-            <div key={i} className="h-32 rounded-3xl bg-zinc-800 animate-pulse" />
+          {Array.from({ length: 5 }).map((_, index) => (
+            <div key={index} className="h-32 animate-pulse rounded-3xl bg-zinc-800" />
           ))}
         </div>
       </div>
@@ -131,7 +320,6 @@ const TweetsFeed = () => {
   return (
     <div className="min-h-screen bg-[#0f0f0f] px-4 pb-20 pt-4 lg:px-10">
       <div className="mx-auto max-w-2xl">
-        {/* Header */}
         <div className="mb-6 flex items-center gap-3">
           <MessageSquare className="text-red-600" size={32} />
           <div>
@@ -140,20 +328,18 @@ const TweetsFeed = () => {
           </div>
         </div>
 
-        {/* Error/Success Messages */}
-        {error && (
-          <div className="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 p-4 text-red-400 text-sm">
+        {error ? (
+          <div className="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-400">
             {error}
           </div>
-        )}
-        {success && (
-          <div className="mb-4 rounded-lg border border-green-500/20 bg-green-500/10 p-4 text-green-400 text-sm">
+        ) : null}
+        {success ? (
+          <div className="mb-4 rounded-lg border border-green-500/20 bg-green-500/10 p-4 text-sm text-green-400">
             {success}
           </div>
-        )}
+        ) : null}
 
-        {/* Tweet Composer */}
-        {user && (
+        {user ? (
           <div className="mb-6 rounded-3xl border border-white/10 bg-white/5 p-6">
             {isComposing ? (
               <form onSubmit={handleCreateTweet}>
@@ -161,21 +347,21 @@ const TweetsFeed = () => {
                   type="text"
                   placeholder="Title"
                   value={composingTweet.tittle}
-                  onChange={(e) =>
-                    setComposingTweet({ ...composingTweet, tittle: e.target.value })
+                  onChange={(event) =>
+                    setComposingTweet({ ...composingTweet, tittle: event.target.value })
                   }
-                  className="w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white placeholder-zinc-500 focus:border-white/20 focus:outline-none mb-3"
+                  className="mb-3 w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white placeholder-zinc-500 focus:border-white/20 focus:outline-none"
                 />
                 <textarea
                   placeholder="What's on your mind?"
                   value={composingTweet.main_content}
-                  onChange={(e) =>
+                  onChange={(event) =>
                     setComposingTweet({
                       ...composingTweet,
-                      main_content: e.target.value,
+                      main_content: event.target.value,
                     })
                   }
-                  className="w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white placeholder-zinc-500 focus:border-white/20 focus:outline-none mb-4"
+                  className="mb-4 w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white placeholder-zinc-500 focus:border-white/20 focus:outline-none"
                   rows={3}
                 />
                 <div className="flex gap-3">
@@ -191,7 +377,7 @@ const TweetsFeed = () => {
                   </button>
                   <button
                     type="submit"
-                    className="flex-1 flex items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2 font-semibold text-white hover:bg-red-500"
+                    className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2 font-semibold text-white hover:bg-red-500"
                   >
                     <Send size={18} />
                     Post
@@ -200,8 +386,9 @@ const TweetsFeed = () => {
               </form>
             ) : (
               <button
+                type="button"
                 onClick={() => setIsComposing(true)}
-                className="w-full flex items-center gap-4 rounded-lg hover:bg-white/5 transition p-3"
+                className="flex w-full items-center gap-4 rounded-lg p-3 transition hover:bg-white/5"
               >
                 <img
                   src={user.avatar}
@@ -212,35 +399,34 @@ const TweetsFeed = () => {
                   type="text"
                   placeholder="What's on your mind?"
                   readOnly
-                  className="flex-1 bg-transparent text-zinc-400 placeholder-zinc-500 cursor-pointer"
+                  className="flex-1 cursor-pointer bg-transparent text-zinc-400 placeholder-zinc-500"
                 />
               </button>
             )}
           </div>
-        )}
+        ) : null}
 
-        {/* Tweet Edit Form */}
-        {editingTweet && (
+        {editingTweet ? (
           <div className="mb-6 rounded-3xl border border-white/10 bg-white/5 p-6">
-            <h3 className="text-lg font-bold text-white mb-4">Edit Tweet</h3>
+            <h3 className="mb-4 text-lg font-bold text-white">Edit Tweet</h3>
             <form onSubmit={handleUpdateTweet}>
               <input
                 type="text"
                 value={editingTweet.tittle}
-                onChange={(e) =>
-                  setEditingTweet({ ...editingTweet, tittle: e.target.value })
+                onChange={(event) =>
+                  setEditingTweet({ ...editingTweet, tittle: event.target.value })
                 }
-                className="w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white mb-3 focus:border-white/20 focus:outline-none"
+                className="mb-3 w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white focus:border-white/20 focus:outline-none"
               />
               <textarea
                 value={editingTweet.main_content}
-                onChange={(e) =>
+                onChange={(event) =>
                   setEditingTweet({
                     ...editingTweet,
-                    main_content: e.target.value,
+                    main_content: event.target.value,
                   })
                 }
-                className="w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white mb-4 focus:border-white/20 focus:outline-none"
+                className="mb-4 w-full rounded-lg border border-white/10 bg-white/5 px-4 py-3 text-white focus:border-white/20 focus:outline-none"
                 rows={3}
               />
               <div className="flex gap-3">
@@ -260,91 +446,275 @@ const TweetsFeed = () => {
               </div>
             </form>
           </div>
-        )}
+        ) : null}
 
-        {/* Tweets Feed */}
         <div className="space-y-4">
           {tweets.length ? (
             tweets.map((tweet) => {
-              const isOwner = user?._id === tweet.owner;
+              const isOwner = currentUserId && String(tweet.author?._id) === currentUserId;
+              const replies = repliesByTweet[tweet._id] || [];
+              const repliesExpanded = Boolean(expandedTweets[tweet._id]);
+              const repliesLoading = Boolean(loadingReplies[tweet._id]);
+
               return (
                 <article
                   key={tweet._id}
                   className="rounded-3xl border border-white/10 bg-white/5 p-6 transition hover:border-white/20 hover:bg-white/10"
                 >
                   <div className="flex items-start justify-between gap-4">
-                    <div className="flex gap-4 flex-1 min-w-0">
+                    <div className="flex min-w-0 flex-1 gap-4">
                       <img
                         src={tweet.author?.avatar || "https://via.placeholder.com/200"}
                         alt={tweet.author?.username || "user"}
-                        className="h-12 w-12 rounded-full object-cover flex-shrink-0"
+                        className="h-12 w-12 flex-shrink-0 rounded-full object-cover"
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
                           <div>
-                            <h2 className="font-bold text-white">
-                              {tweet.author?.username || "Unknown User"}
-                            </h2>
+                            <h2 className="font-bold text-white">{tweet.author?.username || "Unknown User"}</h2>
                             <p className="text-xs text-zinc-500">
-                              {formatTimeAgo(tweet.created_At || tweet.createdAt)}
+                              {formatReplyTime(tweet.created_At || tweet.createdAt)}
                             </p>
                           </div>
                         </div>
-                        <h3 className="mt-2 font-bold text-white text-lg">{tweet.tittle}</h3>
+                        <h3 className="mt-2 text-lg font-bold text-white">{tweet.tittle}</h3>
                         <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-zinc-300">
                           {tweet.main_content}
                         </p>
                       </div>
                     </div>
 
-                    {/* Actions */}
-                    {isOwner && (
-                      <div className="flex gap-2 flex-shrink-0">
+                    {isOwner ? (
+                      <div className="flex flex-shrink-0 gap-2">
                         <button
-                          onClick={() => setEditingTweet(tweet)}
-                          className="rounded-lg bg-zinc-800 p-2 text-white hover:bg-zinc-700 transition"
+                          type="button"
+                          onClick={() =>
+                            setEditingTweet({
+                              _id: tweet._id,
+                              tittle: tweet.tittle,
+                              main_content: tweet.main_content,
+                            })
+                          }
+                          className="rounded-lg bg-zinc-800 p-2 text-white transition hover:bg-zinc-700"
                           title="Edit tweet"
                         >
                           <Edit2 size={16} />
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleDeleteTweet(tweet._id)}
-                          className="rounded-lg bg-red-600/20 p-2 text-red-400 hover:bg-red-600/30 transition"
+                          className="rounded-lg bg-red-600/20 p-2 text-red-400 transition hover:bg-red-600/30"
                           title="Delete tweet"
                         >
                           <Trash2 size={16} />
                         </button>
                       </div>
-                    )}
+                    ) : null}
                   </div>
 
-                  {/* Interactions */}
-                  <div className="mt-4 flex items-center gap-4 text-sm">
+                  <div className="mt-4 flex flex-wrap items-center gap-5 text-sm">
                     <button
-                      onClick={() => handleLikeTweet(tweet._id)}
-                      className="flex items-center gap-1 text-zinc-400 hover:text-red-500 transition"
+                      type="button"
+                      onClick={() => handleTweetReaction(tweet._id, `/likes/toggle/${tweet._id}`)}
+                      className={`flex items-center gap-2 transition ${
+                        tweet.isLiked ? "text-red-400" : "text-zinc-400 hover:text-red-500"
+                      }`}
                     >
-                      <Heart size={16} fill="currentColor" />
+                      <ThumbsUp size={16} />
                       {tweet.likesCount || 0}
                     </button>
                     <button
-                      onClick={() => handleDislikeTweet(tweet._id)}
-                      className="flex items-center gap-1 text-zinc-400 hover:text-blue-500 transition"
+                      type="button"
+                      onClick={() => handleTweetReaction(tweet._id, `/dislikes/toggle/${tweet._id}`)}
+                      className={`flex items-center gap-2 transition ${
+                        tweet.isDisliked ? "text-blue-400" : "text-zinc-400 hover:text-blue-500"
+                      }`}
                     >
-                      <Heart size={16} className="rotate-180" />
+                      <ThumbsDown size={16} />
                       {tweet.dislikesCount || 0}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleReplies(tweet._id)}
+                      className="flex items-center gap-2 text-zinc-400 transition hover:text-white"
+                    >
+                      <MessageSquare size={16} />
+                      {tweet.repliesCount || 0} replies
+                    </button>
                   </div>
+
+                  {repliesExpanded ? (
+                    <div className="mt-6 rounded-2xl border border-white/10 bg-black/20 p-4">
+                      <div className="mb-4 flex items-center justify-between gap-3">
+                        <h4 className="text-sm font-semibold uppercase tracking-[0.2em] text-zinc-400">Replies</h4>
+                        {repliesLoading ? <Loader2 size={16} className="animate-spin text-zinc-500" /> : null}
+                      </div>
+
+                      <div className="mb-4 flex gap-3">
+                        <img
+                          src={user?.avatar || "https://via.placeholder.com/200"}
+                          alt={user?.username || "user"}
+                          className="h-10 w-10 rounded-full object-cover"
+                        />
+                        <div className="flex-1">
+                          <textarea
+                            value={replyDrafts[tweet._id] || ""}
+                            onChange={(event) =>
+                              setReplyDrafts((previous) => ({
+                                ...previous,
+                                [tweet._id]: event.target.value,
+                              }))
+                            }
+                            rows={3}
+                            placeholder="Write a reply..."
+                            className="w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white placeholder-zinc-500 outline-none focus:border-white/20"
+                          />
+                          <div className="mt-3 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleReplySubmit(tweet._id)}
+                              disabled={!replyDrafts[tweet._id]?.trim() || submittingReplyFor === tweet._id}
+                              className="rounded-full bg-red-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                            >
+                              {submittingReplyFor === tweet._id ? "Posting..." : "Reply"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-4">
+                        {replies.map((reply) => {
+                          const isReplyOwner = currentUserId && String(reply.author?._id || reply.owner) === currentUserId;
+                          const isEditingReply = editingReply?._id === reply._id;
+                          const isReplyBusy = replyActionId === reply._id;
+
+                          return (
+                            <div key={reply._id} className="rounded-2xl border border-white/5 bg-white/[0.03] p-4">
+                              <div className="flex gap-3">
+                                <img
+                                  src={reply.author?.avatar || "https://via.placeholder.com/200"}
+                                  alt={reply.author?.username || "reply author"}
+                                  className="h-10 w-10 rounded-full object-cover"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-semibold text-white">
+                                      @{reply.author?.username || "user"}
+                                    </span>
+                                    <span className="text-xs text-zinc-500">
+                                      {formatReplyTime(reply.created_At || reply.createdAt || reply.updated_At || reply.updatedAt)}
+                                    </span>
+                                  </div>
+
+                                  {isEditingReply ? (
+                                    <div className="mt-3 space-y-3">
+                                      <textarea
+                                        value={editingReply.content}
+                                        onChange={(event) =>
+                                          setEditingReply((previous) => ({
+                                            ...previous,
+                                            content: event.target.value,
+                                          }))
+                                        }
+                                        rows={3}
+                                        className="w-full rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-sm text-white outline-none focus:border-white/20"
+                                      />
+                                      <div className="flex flex-wrap gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={handleSaveReplyEdit}
+                                          disabled={!editingReply.content.trim() || isReplyBusy}
+                                          className="rounded-full bg-red-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-red-500 disabled:cursor-not-allowed disabled:bg-zinc-700"
+                                        >
+                                          Save changes
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingReply(null)}
+                                          className="rounded-full border border-white/10 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/5"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <p className="mt-2 whitespace-pre-wrap text-sm text-zinc-300">{reply.content}</p>
+                                  )}
+
+                                  <div className="mt-4 flex flex-wrap items-center gap-4 text-xs text-zinc-400">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReplyReaction(tweet._id, reply._id, `/likes/toggle/${reply._id}`)}
+                                      disabled={isReplyBusy}
+                                      className={`flex items-center gap-1 transition ${
+                                        reply.isLiked ? "text-red-400" : "hover:text-red-400"
+                                      } disabled:cursor-not-allowed`}
+                                    >
+                                      <ThumbsUp size={14} />
+                                      {reply.likesCount || 0}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReplyReaction(tweet._id, reply._id, `/dislikes/toggle/${reply._id}`)}
+                                      disabled={isReplyBusy}
+                                      className={`flex items-center gap-1 transition ${
+                                        reply.isDisliked ? "text-blue-400" : "hover:text-blue-400"
+                                      } disabled:cursor-not-allowed`}
+                                    >
+                                      <ThumbsDown size={14} />
+                                      {reply.dislikesCount || 0}
+                                    </button>
+
+                                    {isReplyOwner ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setEditingReply({
+                                              _id: reply._id,
+                                              tweetId: tweet._id,
+                                              content: reply.content || "",
+                                            })
+                                          }
+                                          className="flex items-center gap-1 transition hover:text-white"
+                                        >
+                                          <Edit2 size={14} />
+                                          Edit
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteReply(tweet._id, reply._id)}
+                                          disabled={isReplyBusy}
+                                          className="flex items-center gap-1 transition hover:text-red-400 disabled:cursor-not-allowed"
+                                        >
+                                          <Trash2 size={14} />
+                                          Delete
+                                        </button>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {!repliesLoading && !replies.length ? (
+                          <div className="rounded-2xl border border-white/5 bg-white/[0.03] px-4 py-6 text-center text-sm text-zinc-400">
+                            No replies yet. Start the discussion.
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
                 </article>
               );
             })
           ) : (
             <div className="rounded-3xl border border-white/10 bg-white/5 px-6 py-16 text-center">
-              <MessageSquare className="mx-auto text-zinc-600 mb-4" size={48} />
-              <h3 className="text-lg font-bold text-white mb-2">No tweets yet</h3>
-              <p className="text-sm text-zinc-400">
-                {user ? "Be the first to share something!" : "Sign in to post tweets"}
-              </p>
+              <MessageSquare className="mx-auto mb-4 text-zinc-600" size={48} />
+              <h3 className="mb-2 text-lg font-bold text-white">No tweets yet</h3>
+              <p className="text-sm text-zinc-400">Be the first to share something.</p>
             </div>
           )}
         </div>
